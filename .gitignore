@@ -1,0 +1,7 @@
+# Materiais da disciplina, inclusive em subpastas
+*.[pP][dD][fF]
+
+# Artefatos locais do Python
+__pycache__/
+*.py[cod]
+.venv/
