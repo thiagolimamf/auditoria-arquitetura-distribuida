@@ -1,14 +1,18 @@
 """D01: simulação discreta de duas filas em série (aplicação e banco)."""
 
+from argparse import ArgumentParser
+from bisect import bisect_left
 from dataclasses import dataclass
-from heapq import heapreplace
-from math import ceil
+from functools import cache
+from heapq import heappop, heappush, heapreplace
+from math import ceil, floor
 from random import Random
 
 
 # Parâmetros do experimento. Taxas inteiras em req/s e tempos de serviço em ms.
 SEMENTE = 20261220
 FATORES = range(1, 11)
+FATORES_ESCALA = range(10, 41)
 AQUECIMENTO_S = 10
 MEDICAO_S = 60
 ROTAS = ("Cardapios", "Pedidos", "Pagamentos", "Relatorios")
@@ -177,5 +181,193 @@ def main():
                       f"{'OK' if ok else 'FALHA':5} {grupos}")
 
 
+# Segunda rodada. O número de instâncias varia, mas o fluxo e os custos são os mesmos.
+def custos_medios(pico, fator):
+    """Trabalho médio por rota em segundos de aplicação por segundo de relógio."""
+    return tuple(
+        taxa * (1 - ACERTO_CACHE if i == CARDAPIOS else 1) * TEMPOS_APP_MS[i] / 1000
+        for i, taxa in enumerate(taxas(pico, fator))
+    )
+
+
+def piso_grupos(custos):
+    return tuple(floor(custo) + 1 for custo in custos)
+
+
+def indicadores(latencias):
+    return percentil(latencias), 100 * sum(t > TIMEOUT_MS for t in latencias) / len(latencias)
+
+
+def atende_pedidos(p95, erro):
+    return p95 < META_P95_MS and erro < META_ERRO_PCT
+
+
+def saidas_app(fluxo, instancias):
+    """Mesmo atendimento FIFO de Grupo, com saídas reutilizáveis entre alocações."""
+    livres = [0.0] * instancias
+    eventos = []
+    houve_espera = False
+    for chegada, rota, duracao, _ in fluxo:
+        if livres[0] > chegada:
+            houve_espera = True
+        fim = max(chegada, livres[0]) + duracao
+        heapreplace(livres, fim)
+        eventos.append((fim, chegada, rota))
+    return eventos, houve_espera
+
+
+def saidas_ideais(fluxo):
+    """Menor instante possível para a k-ésima saída do banco, em cada posição k."""
+    fim = 0.0
+    saidas = []
+    for entrada in sorted(t + d for t, _, d, _ in fluxo):
+        fim = max(fim, entrada) + BANCO_NORMAL_MS
+        saidas.append(fim)
+    return saidas
+
+
+def banco_inviavel(eventos, pedidos, ideais):
+    """Provar a falha inclusive para todas as ampliações desta alocação.
+
+    Em FIFO, acrescentar servidores à aplicação só pode adiantar as saídas
+    individuais. Quem já chegou ao banco antes do primeiro instante possível
+    de um Pedido continuará à frente dele. O horário de saída nessa posição
+    com aplicação sem filas é um limite inferior para o fim desse Pedido.
+    """
+    limites = []
+    for chegada, duracao in pedidos:
+        anteriores = bisect_left(eventos, (chegada + duracao,))
+        limites.append(ideais[anteriores] - chegada)
+    return not atende_pedidos(*indicadores(limites))
+
+
+def buscar_minimo(piso, visitar):
+    """Priorizar o menor total, sem supor que o p95 final seja monotônico."""
+    fila = [(sum(piso), piso)]
+    vistos = {piso}
+    while fila:
+        total, tamanhos = heappop(fila)
+        passou, ampliaveis = visitar(tamanhos)
+        if passou:
+            return tamanhos
+        for i in ampliaveis:
+            proximo = tamanhos[:i] + (tamanhos[i] + 1,) + tamanhos[i + 1:]
+            if proximo not in vistos:
+                vistos.add(proximo)
+                heappush(fila, (total + 1, proximo))
+    return None
+
+
+@dataclass(frozen=True)
+class Medida:
+    p95: float
+    erro: float
+    uso_banco: float
+    atrasos: tuple[float, ...]
+
+
+def concluir_no_banco(eventos, separados, totais):
+    """Contar os prazos desde a entrada no gateway, inclusive além de FIM_MS."""
+    bancos = [Grupo(1) for _ in ROTAS] if separados else [Grupo(1)] * len(ROTAS)
+    atrasados = [0] * len(ROTAS)
+    latencias = []
+    for fim_app, chegada, rota in eventos:
+        fim = bancos[rota].atender(fim_app, BANCO_NORMAL_MS)
+        if chegada >= INICIO_MS:
+            latencia = fim - chegada
+            if rota == PEDIDOS:
+                latencias.append(latencia)
+            if latencia > TIMEOUT_MS:
+                atrasados[rota] += 1
+    assert len(latencias) == totais[PEDIDOS]
+    demais = tuple(100 * n / totais[i] for i, n in enumerate(atrasados) if i != PEDIDOS)
+    return Medida(*indicadores(latencias), max(b.utilizacao() for b in bancos), demais)
+
+
+def piso_de_pedidos(tamanho, saidas):
+    """Descartar tamanhos menores só se falham mesmo com espera zero no banco."""
+    while tamanho > 1:
+        eventos, _ = saidas(tamanho - 1)
+        minimo = [fim + BANCO_NORMAL_MS - t for fim, t, rota in eventos
+                  if rota == PEDIDOS and t >= INICIO_MS]
+        # Menos instâncias em FIFO não adiantam a saída de nenhum pedido.
+        if not atende_pedidos(*indicadores(minimo)):
+            break
+        tamanho -= 1
+    return tamanho
+
+
+def dimensionar(pico, fator):
+    """Compartilhar as mesmas entradas entre as três arquiteturas e os dois mínimos."""
+    fluxo = [r for r in gerar_carga(pico, fator) if not r[3]]
+    por_rota = [[] for _ in ROTAS]
+    for requisicao in fluxo:
+        por_rota[requisicao[1]].append(requisicao)
+    pedidos = [(t, d) for t, _, d, _ in por_rota[PEDIDOS] if t >= INICIO_MS]
+    ideais = saidas_ideais(fluxo)
+    totais = tuple(taxa * MEDICAO_S for taxa in taxas(pico, fator))
+    custos = custos_medios(pico, fator)
+
+    @cache
+    def saidas(rota, tamanho):
+        return saidas_app(fluxo if rota is None else por_rota[rota], tamanho)
+
+    @cache
+    def testar(tamanhos, separados):
+        mono = len(tamanhos) == 1
+        partes = [saidas(None if mono else i, n) for i, n in enumerate(tamanhos)]
+        eventos = sorted(e for grupo, _ in partes for e in grupo)
+        medida = concluir_no_banco(eventos, separados, totais)
+        passou = atende_pedidos(medida.p95, medida.erro)
+        # Se o grupo já inicia todas as tarefas imediatamente, mais instâncias
+        # reproduzem as mesmas saídas. Em S4, só o grupo de Pedidos afeta a meta.
+        ampliar = tuple(i for i, (_, espera) in enumerate(partes)
+                        if espera and (not separados or i == PEDIDOS))
+        if not passou and not separados and banco_inviavel(eventos, pedidos, ideais):
+            ampliar = ()
+        return medida, passou, ampliar
+
+    resultados = []
+    for nome in ("M1", "S1", "S4"):
+        mono, separados = nome == "M1", nome == "S4"
+        piso = piso_grupos((sum(custos),) if mono else custos)
+        grupo = 0 if mono else PEDIDOS
+        livre = [1] * len(piso)
+        livre[grupo] = piso_de_pedidos(
+            piso[grupo], lambda n: saidas(None if mono else PEDIDOS, n)
+        )
+        for modo, base in (("Ped", tuple(livre)), ("Apl", piso)):
+            melhor = buscar_minimo(base, lambda ns: testar(ns, separados)[1:])
+            # Sem solução, apresentar uma medição no piso de capacidade média.
+            referencia = melhor if melhor is not None else piso
+            medida, passou, _ = testar(referencia, separados)
+            assert passou == (melhor is not None)
+            resultados.append((nome, modo, melhor, referencia, medida))
+    saidas.cache_clear()
+    testar.cache_clear()
+    return resultados
+
+
+def escala():
+    print(f"Seed {SEMENTE} | Dist=distribuido | Ped=so Pedidos Apl=aplicacao dimensionada")
+    print("N=- sem solucao: medidas e alocacao de referencia no piso de capacidade media")
+    print("Perfil  x Arq Modo   N  App(C/P/Pg/R)   p95_ms   Erro%    BD%  Atrasos% C/Pg/R")
+    for pico in (False, True):
+        perfil = "Pico" if pico else "Dist"
+        for fator in FATORES_ESCALA:
+            for nome, modo, melhor, referencia, m in dimensionar(pico, fator):
+                total = "-" if melhor is None else str(sum(melhor))
+                alocacao = "/".join(map(str, referencia))
+                atrasos = "/".join(f"{v:.2f}" for v in m.atrasos)
+                print(f"{perfil:6} {fator:2}  {nome}  {modo}  {total:>3}  {alocacao:13}"
+                      f"{m.p95:9.2f} {m.erro:7.3f} {m.uso_banco:6.2f}  {atrasos}")
+
+
 if __name__ == "__main__":
-    main()
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--escala", action="store_true",
+                        help="dimensionar de 10x a 40x em vez da rodada original de 1x a 10x")
+    if parser.parse_args().escala:
+        escala()
+    else:
+        main()
