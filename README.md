@@ -1,5 +1,7 @@
 # D01 · Doze instâncias para uma plataforma de delivery
 
+Esta página preserva a rodada original de 1× a 10×. A [segunda rodada, de 10× a 40×](#escala), permite variar o número de instâncias e a quantidade de bancos.
+
 ## Objetivo
 
 Verificar se um monólito modular replicado com cache de cardápios mantém o atendimento de **Pedidos** até dez vezes a demanda inicial. A alternativa da consultoria reserva três instâncias para cada um dos quatro serviços. O experimento isola o efeito dessa divisão sobre as filas da aplicação e do banco.
@@ -208,3 +210,46 @@ BD   10  S    4800   13442.6  100.00   68.3  100.0     13306.3    10.31  FALHA 1
 O teste compara a alocação das 12 instâncias com **um banco único por arquitetura**. Não testa failover, réplica de leitura, execução assíncrona dos relatórios, chamadas entre serviços, idempotência ou a API externa de pagamentos. As rotas geram trabalhos independentes. O modelo não reproduz todo o fluxo de uma compra.
 
 A taxa de acerto do cache é uma premissa. Não há catálogo real, expiração, invalidação ou teste do limite de cinco minutos. O modelo libera a instância antes da espera no banco e usa filas sem limite. Os tempos sob sobrecarga dependem da duração da janela. Uma semente e uma execução não medem variabilidade entre execuções, custo de operação nem capacidade real de produção.
+
+<a id="escala"></a>
+
+## Segunda rodada · Quando distribuir de 10× a 40×?
+
+### Hipótese
+
+Com cache e capacidade de aplicação ajustável, o monólito deve atender Pedidos até perto do limite do banco único. Antes desse ponto, espera-se que ele precise de, no máximo, tantas instâncias quanto os serviços dimensionados separadamente. Depois, repartir a aplicação sobre o mesmo banco não deve sustentar toda a demanda. Quatro bancos independentes devem ampliar a faixa atendida.
+
+### Previsão antes da execução
+
+Cada operação ocupa o banco por 2,5 ms, o que dá **400 operações/s**. Seja `f` o fator da demanda. Com 90% de probabilidade de acerto no gateway, a taxa média que precisa de banco é
+
+| Perfil | Operações/s após o cache | Em 20× | Em 40× | Limite nominal de um banco |
+|---|---:|---:|---:|---:|
+| Distribuído | (12 × 0,1 + 8 + 6 + 4) × f = 19,2 × f | 384 | 768 | 20,83× |
+| Pico em Cardápios | (30 × f − 18) × 0,1 + 18 = 3 × f + 16,2 | 76,2 | 136,2 | 127,93×, fora do teste |
+
+Em 21× distribuído, a média prevista é 403,2 operações/s. Numa janela curta, a fila pode crescer sem violar de imediato as metas. Com banco por serviço, o maior volume previsto em 40× distribuído é o de Pedidos, com 320 operações/s. O pico exclusivo de Cardápios deve permanecer abaixo do limite do banco nas três opções.
+
+### Procedimento
+
+Dentro de `experimento/`, executar uma única vez:
+
+```sh
+python simulacao.py --escala
+```
+
+1. Gerar 31 patamares inteiros de 10× a 40× em cada perfil, sempre com cache. Reutilizar a semente, o aquecimento, a janela, os custos e as mesmas requisições da primeira rodada em cada comparação. Cada configuração começa com filas vazias.
+2. Comparar **M1**, monólito com um grupo de aplicação e um banco, **S1**, quatro serviços com grupos de tamanhos independentes e um banco, e **S4**, os mesmos serviços com quatro bancos de 400 operações/s cada. Cada requisição que passa pelo gateway faz uma operação no banco correspondente. A ordem das alocações é Cardápios, Pedidos, Pagamentos e Relatórios.
+3. Buscar o menor total inteiro de instâncias de aplicação, com pelo menos uma por grupo. Avaliar em ordem crescente de total, desempatar pela ordem das alocações e reaproveitar cálculos idênticos. Parar ao encontrar a primeira solução. Descartar apenas tamanhos comprovadamente insuficientes ou equivalentes a outros já avaliados.
+4. Registrar o **mínimo de Pedidos** com apenas as duas metas solicitadas. Comparar com o **mínimo dimensionado**, que usa as mesmas metas e reserva capacidade de aplicação para toda a demanda média de cada grupo. Para esse segundo cálculo, o número de instâncias de cada grupo deve superar estritamente a soma de `taxa média após cache × tempo médio de aplicação em segundos` de suas rotas. Esse piso evita beneficiar uma opção por represar outras rotas antes do banco. Não garante prazos nessas rotas.
+5. Manter a capacidade do banco fora dos critérios de aprovação. Confrontar o primeiro descumprimento observado com o limite nominal e registrar qualquer recuperação em patamares posteriores. Um caso sem solução será indicado por um traço, nunca por zero instâncias.
+
+### Métricas e critério de refutação
+
+As duas metas são **p95 de Pedidos < 1.000 ms** e **menos de 1% dos Pedidos acima de 1.500 ms**. Usar os valores sem arredondamento e incluir pedidos concluídos depois da janela. Registrar total e distribuição de instâncias, ocupação do banco mais ocupado e atrasos nas demais rotas. Os 95% de ocupação da primeira rodada servem apenas de alerta.
+
+Refuta a previsão de suficiência uma falha do monólito antes do limite nominal. Refuta a previsão de economia um patamar abaixo do limite em que S1 precisa de menos instâncias que M1. Se S1 cumprir as duas metas onde M1 falha, há um contraexemplo para Pedidos. Verificar se a vantagem persiste com os grupos dimensionados e se o banco consegue absorver o fluxo em regime contínuo. Se S4 também falhar dentro da faixa prevista, a expectativa de que quatro bancos bastariam fica refutada.
+
+### Resultado esperado
+
+O limite operacional deve surgir primeiro no perfil distribuído, perto de 21× para M1 e S1 dimensionados. Espera-se que S4 cumpra as metas até 40× nos dois perfis. Se o mínimo de Pedidos favorecer serviços que deixam filas crescer em outras rotas, esse ganho não demonstra que a plataforma inteira suporta a carga. A comparação de um banco com quatro também altera a capacidade total disponível.
